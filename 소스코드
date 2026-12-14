@@ -1,0 +1,621 @@
+import cv2
+import time
+import threading
+import sys
+import subprocess
+
+sys.path.insert(
+    0,
+    "/home/jetson/vl53_driver/VL53L0X-python/python"
+)
+
+import VL53L0X
+from smbus2 import SMBus
+from ultralytics import YOLO
+
+
+# ==============================
+# 기본 설정
+# ==============================
+
+I2C_BUS = 7
+MPU_ADDR = 0x68
+VL53_ADDR = 0x29
+
+MODEL_PATH = "/home/jetson/downloads/yolo26n.pt"
+
+SPEECH_INTERVAL = 4.0
+
+sensor_data = {
+    "distance": None,
+    "accel": (0, 0, 0),
+    "gyro": (0, 0, 0),
+    "error": ""
+}
+
+lock = threading.Lock()
+running = True
+
+last_speech_time = 0
+
+
+# ==============================
+# MPU6050 센서
+# ==============================
+
+def read_word(bus, address, reg):
+
+    high = bus.read_byte_data(address, reg)
+    low = bus.read_byte_data(address, reg + 1)
+
+    value = (high << 8) | low
+
+    if value >= 32768:
+        value -= 65536
+
+    return value
+
+
+def read_mpu(bus):
+
+    accel = (
+        read_word(bus, MPU_ADDR, 0x3B),
+        read_word(bus, MPU_ADDR, 0x3D),
+        read_word(bus, MPU_ADDR, 0x3F)
+    )
+
+    gyro = (
+        read_word(bus, MPU_ADDR, 0x43),
+        read_word(bus, MPU_ADDR, 0x45),
+        read_word(bus, MPU_ADDR, 0x47)
+    )
+
+    accel = tuple(
+        round(v / 16384, 2) for v in accel
+    )
+
+    gyro = tuple(
+        round(v / 131, 2) for v in gyro
+    )
+
+    return accel, gyro
+
+
+# ==============================
+# VL53L0X 거리 센서
+# ==============================
+
+def sensor_thread():
+
+    global running
+
+    tof = VL53L0X.VL53L0X(
+        i2c_bus=I2C_BUS,
+        i2c_address=VL53_ADDR
+    )
+
+    tof_opened = False
+    ranging_started = False
+
+    try:
+
+        print("VL53L0X initializing...")
+
+        tof.open()
+        tof_opened = True
+
+        tof.start_ranging(
+            VL53L0X.Vl53l0xAccuracyMode.GOOD
+        )
+
+        ranging_started = True
+
+        timing = tof.get_timing()
+
+        if timing < 20000:
+            timing = 20000
+
+        print("VL53L0X ready")
+
+        with SMBus(I2C_BUS) as bus:
+
+            bus.write_byte_data(
+                MPU_ADDR,
+                0x6B,
+                0x00
+            )
+
+            print("MPU6050 ready")
+
+            while running:
+
+                try:
+
+                    distance_mm = tof.get_distance()
+
+                    if 0 < distance_mm <= 20000:
+                        distance_cm = distance_mm / 10.0
+                    else:
+                        distance_cm = None
+
+                    accel, gyro = read_mpu(bus)
+
+                    with lock:
+
+                        sensor_data["distance"] = distance_cm
+                        sensor_data["accel"] = accel
+                        sensor_data["gyro"] = gyro
+
+                        if distance_cm is None:
+                            sensor_data["error"] = "Invalid distance"
+                        else:
+                            sensor_data["error"] = ""
+
+                except Exception as e:
+
+                    with lock:
+                        sensor_data["distance"] = None
+                        sensor_data["error"] = str(e)
+
+                    print("Sensor read error:", e)
+
+                time.sleep(timing / 1000000.0)
+
+    except Exception as e:
+
+        with lock:
+            sensor_data["distance"] = None
+            sensor_data["error"] = str(e)
+
+        print("Sensor initialization error:", e)
+
+    finally:
+
+        if ranging_started:
+            tof.stop_ranging()
+
+        if tof_opened:
+            tof.close()
+
+        print("Sensor thread stopped")
+
+
+# ==============================
+# 한국어 음성 안내
+# ==============================
+
+def speak_person(distance_cm):
+
+    global last_speech_time
+
+    current_time = time.time()
+
+    # 4초 간격으로 음성 출력
+    if current_time - last_speech_time < SPEECH_INTERVAL:
+        return
+
+    distance_text = round(distance_cm, 1)
+
+    message = (
+        f"전방 {distance_text}센티미터에 사람이 있습니다."
+    )
+
+    try:
+
+        subprocess.Popen([
+            "espeak-ng",
+            "-v",
+            "ko",
+            message
+        ])
+
+        last_speech_time = current_time
+
+        print("VOICE:", message)
+
+    except Exception as e:
+
+        print("Voice error:", e)
+
+
+# ==============================
+# YOLO 모델 로딩
+# ==============================
+
+print("YOLO Model Loading...")
+
+model = YOLO(MODEL_PATH)
+
+print("YOLO Model Loading Success")
+
+
+# ==============================
+# 카메라 설정
+# ==============================
+
+pipeline = (
+    "nvarguscamerasrc sensor-id=0 ! "
+    "video/x-raw(memory:NVMM), width=1280, height=720, "
+    "format=NV12, framerate=30/1 ! "
+    "nvvidconv ! "
+    "video/x-raw, format=BGRx ! "
+    "videoconvert ! "
+    "video/x-raw, format=BGR ! "
+    "appsink drop=true max-buffers=1 sync=false"
+)
+
+cap = cv2.VideoCapture(
+    pipeline,
+    cv2.CAP_GSTREAMER
+)
+
+if not cap.isOpened():
+
+    print("camera connect failed")
+    sys.exit()
+
+
+# ==============================
+# 센서 스레드 시작
+# ==============================
+
+thread = threading.Thread(
+    target=sensor_thread,
+    daemon=True
+)
+
+thread.start()
+
+print("Smart Vest System Start")
+print("ESC key: Exit")
+
+
+# ==============================
+# 메인 실행
+# ==============================
+
+try:
+
+    while True:
+
+        ret, frame = cap.read()
+
+        if not ret:
+
+            print("camera failed")
+            break
+
+        frame = cv2.rotate(
+            frame,
+            cv2.ROTATE_180
+        )
+
+        height, width = frame.shape[:2]
+
+        # YOLO 객체 인식
+        results = model.predict(
+            frame,
+            device=0,
+            imgsz=640,
+            conf=0.5,
+            verbose=False
+        )
+
+        result = results[0]
+
+        display = result.plot()
+
+        left_end = width // 3
+        right_start = (width * 2) // 3
+
+        # 화면 구역 표시
+        cv2.line(
+            display,
+            (left_end, 0),
+            (left_end, height),
+            (255, 255, 0),
+            2
+        )
+
+        cv2.line(
+            display,
+            (right_start, 0),
+            (right_start, height),
+            (255, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            display,
+            "LEFT",
+            (20, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            display,
+            "CENTER",
+            (left_end + 15, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 0),
+            2
+        )
+
+        cv2.putText(
+            display,
+            "RIGHT",
+            (right_start + 15, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 0),
+            2
+        )
+
+
+        # ==============================
+        # 객체 인식 결과 분류
+        # ==============================
+
+        obstacle_classes = {
+            "person",
+            "bicycle",
+            "car",
+            "motorcycle",
+            "bus",
+            "truck",
+            "chair",
+            "bench",
+            "dog"
+        }
+
+        detected_objects = {
+            "LEFT": [],
+            "CENTER": [],
+            "RIGHT": []
+        }
+
+        # 중앙에 사람이 있는지 확인
+        center_person_detected = False
+
+        for box in result.boxes:
+
+            cls_id = int(box.cls[0])
+
+            class_name = model.names[cls_id]
+
+            if class_name not in obstacle_classes:
+                continue
+
+            x1, y1, x2, y2 = map(
+                int,
+                box.xyxy[0].tolist()
+            )
+
+            object_center = (x1 + x2) // 2
+
+            if object_center < left_end:
+
+                zone = "LEFT"
+
+            elif object_center < right_start:
+
+                zone = "CENTER"
+
+            else:
+
+                zone = "RIGHT"
+
+            detected_objects[zone].append(class_name)
+
+            # 중앙 영역에 사람이 있는지 확인
+            if zone == "CENTER" and class_name == "person":
+
+                center_person_detected = True
+
+
+        # ==============================
+        # 구역별 객체 표시
+        # ==============================
+
+        y_position = 190
+
+        for zone, objects in detected_objects.items():
+
+            if objects:
+                object_text = ", ".join(objects)
+            else:
+                object_text = "None"
+
+            cv2.putText(
+display,
+                f"{zone}: {object_text}",
+                (20, y_position),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (255, 255, 255),
+                2
+            )
+
+            y_position += 30
+
+
+        # ==============================
+        # 센서 데이터 가져오기
+        # ==============================
+
+        with lock:
+
+            distance = sensor_data["distance"]
+
+            accel = sensor_data["accel"]
+
+            gyro = sensor_data["gyro"]
+
+            error = sensor_data["error"]
+
+
+        # ==============================
+        # 위험도 판단
+        # ==============================
+
+        if error or distance is None:
+
+            risk = "SENSOR CHECK"
+            risk_color = (0, 165, 255)
+
+        elif distance < 80:
+
+            if detected_objects["CENTER"]:
+
+                risk = "DANGER"
+                risk_color = (0, 0, 255)
+
+            else:
+
+                risk = "CHECK FRONT"
+                risk_color = (0, 165, 255)
+
+        elif distance < 150:
+
+            risk = "CAUTION"
+            risk_color = (0, 165, 255)
+
+        elif detected_objects["CENTER"]:
+
+            risk = "CAUTION"
+            risk_color = (0, 165, 255)
+
+        elif detected_objects["LEFT"] or detected_objects["RIGHT"]:
+
+            risk = "CAUTION"
+            risk_color = (0, 165, 255)
+
+        else:
+
+            risk = "SAFE"
+            risk_color = (0, 255, 0)
+
+
+        # ==============================
+        # 음성 안내 기능
+        # ==============================
+
+        if (
+            center_person_detected
+            and distance is not None
+            and not error
+        ):
+
+            speak_person(distance)
+
+
+        # ==============================
+        # 거리 표시
+        # ==============================
+
+        if distance is None:
+
+            distance_text = "Distance: Waiting"
+
+        else:
+
+            distance_text = f"Distance: {distance:.1f} cm"
+
+        cv2.putText(
+            display,
+            distance_text,
+            (20, 65),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255, 255, 255),
+            2
+        )
+
+
+        # ==============================
+        # 가속도 표시
+        # ==============================
+
+        cv2.putText(
+            display,
+            f"ACCEL: {accel}",
+            (20, 100),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            2
+        )
+
+
+        # ==============================
+        # 자이로 표시
+        # ==============================
+
+        cv2.putText(
+            display,
+            f"GYRO: {gyro}",
+            (20, 135),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            2
+        )
+
+
+        # ==============================
+        # 위험도 표시
+        # ==============================
+
+        cv2.putText(
+            display,
+            f"RISK: {risk}",
+            (20, 175),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            risk_color,
+            3
+        )
+
+
+        if error:
+
+            cv2.putText(
+                display,
+                "SENSOR ERROR",
+                (20, 210),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 0, 255),
+                2
+            )
+
+
+        # ==============================
+        # 화면 출력
+        # ==============================
+
+        cv2.imshow(
+            "AI smart Vest",
+            display
+        )
+
+        if cv2.waitKey(1) & 0xFF == 27:
+
+            break
+
+
+finally:
+
+    running = False
+
+    cap.release()
+
+    cv2.destroyAllWindows()
+
+    thread.join(timeout=2)
+
+    print("Smart Vest System Done")
